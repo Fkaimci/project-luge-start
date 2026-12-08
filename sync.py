@@ -11,6 +11,13 @@ Vorlage: mci-luge-start/sync.py (resample_to_common_time).
 """
 import numpy as np
 
+from imu import find_imu_event
+from video import find_video_event
+
+
+
 
 def synchronize(video, imu):
-    raise NotImplementedError("Franka: synchronize fehlt noch")
+    return _synchronize(video["t"], video["x"], video["y"], imu["t"], imu["a"], imu["w"], imu["v"])
+
+
