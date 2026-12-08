@@ -75,3 +75,8 @@ def find_video_event(t, x):
         x = -x  # umdrehen, dann ist die Streckung wieder ein Tal
     taeler, _ = find_peaks(-x, prominence=0.05)  # Tal = Berg von -x, mind. 5 cm tief (Rauschen fliegt raus)
     return t[taeler[-1]]  # letztes Tal -> Zeit in Sekunden
+
+
+def tracking_score(x):
+    """Anteil der Frames mit erkanntem Marker, 0.0 bis 1.0 (nan = nicht erkannt)."""
+    return float(1 - np.isnan(x).mean())
