@@ -1,6 +1,5 @@
 import os
 import tkinter as tk
-import urllib.request
 from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
@@ -67,13 +66,12 @@ def _start_value(values):
 
 
 # Plots
-def draw_signals(fig, canvas, data, markers, pose=None):
+def draw_signals(fig, canvas, data, markers):
     """selben Zeitachse Rückgabe Liste der senkrechten Linien für die aktuelle Videozeit (eine pro Plot)."""
     fig.clear()
-    rows = 3 if pose is not None else 2          # Weg + v (+ Pose)
-    axes = fig.subplots(rows, 1, sharex=True)
-    ax_pos, ax_v = axes[:2]
     t = data["t"]
+    axes = fig.subplots(2, 1, sharex=True)
+    ax_pos, ax_v = axes
 
     # Kamera: Weg in x und y ab Startposition
     ax_pos.plot(t, data["x"] - _start_value(data["x"]), color=AXIS_COLORS[0], label="x (Kamera)")
@@ -83,18 +81,6 @@ def draw_signals(fig, canvas, data, markers, pose=None):
     # IMU: Geschwindigkeit
     ax_v.plot(t, data["v"], color="tab:purple", label="v_x (IMU)")
     ax_v.set_ylabel("v [m/s]")
-
-    if pose is not None:
-        ax_p = axes[2]
-        for name, color in [("Knie", "tab:red"), ("Hüfte", "tab:brown"), ("Ellbogen", "tab:gray")]:
-            ax_p.plot(pose["t"], pose[name], color=color, label=name)
-        ax_p.set_ylabel("Winkel [°]")
-
-    if pose is not None:
-        ax_p = axes[4]
-        for name, color in [("Knie", "tab:red"), ("Hüfte", "tab:brown"), ("Ellbogen", "tab:gray")]:
-            ax_p.plot(pose["t"], pose[name], color=color, label=name)
-        ax_p.set_ylabel("Winkel [°]")
 
     axes[-1].set_xlabel("Zeit [s] (Video-Uhr)")
 
@@ -133,11 +119,6 @@ def move_lines(state, canvas, t):
 
 # Video-Panel: Bild, Slider, Play/Pause, Frame-Sprung
 
-# Verbindungen zwischen den Pose-Punkten (MediaPipe-Nummern) für das Skelett
-SKELETON = [(11, 12), (11, 13), (13, 15), (12, 14), (14, 16), (11, 23), (12, 24), (23, 24),
-            (23, 25), (25, 27), (24, 26), (26, 28)]
-
-
 class VideoPanel:
     """Zeigt ein Video in `parent`. seek(t) springt zur Zeit t [s]; on_seek(t) meldet jede neue Zeit."""
 
@@ -152,14 +133,12 @@ class VideoPanel:
         self.frame_nr = -1                       # welcher Frame gerade im Bild ist
         self.next_read = 0                       # welchen Frame cap.read() als Nächstes liefert
         self.playing = False
-        self.pose_points = None                  # Liste: pro Frame (33, 2) Pixel oder None
 
         # Bild
         self.fig = Figure(figsize=(4, 2.6), dpi=100)
         self.ax = self.fig.add_axes([0, 0, 1, 0.92])
         self.ax.axis("off")
         self.image = None
-        self.skeleton_lines = []
         self.canvas = FigureCanvasTkAgg(self.fig, master=parent)
         self.canvas.get_tk_widget().pack(fill="both", expand=True)
 
@@ -208,7 +187,6 @@ class VideoPanel:
             self.image = self.ax.imshow(rgb)
         else:
             self.image.set_data(rgb)
-        self._draw_skeleton()
         t = nr / self.fps
         self.ax.set_title(f"Frame {nr}   t = {t:.3f} s", fontsize=9)
         self.canvas.draw_idle()
@@ -249,24 +227,6 @@ class VideoPanel:
         self.show_frame(self.frame_nr + 1)
         self.parent.after(int(1000 / self.fps), self._play_step)
 
-    #Pose-Skelett
-    def set_pose(self, points):
-        self.pose_points = points
-        self._draw_skeleton()
-        self.canvas.draw_idle()
-
-    def _draw_skeleton(self):
-        for line in self.skeleton_lines:
-            line.remove()
-        self.skeleton_lines = []
-        if self.pose_points is None or not 0 <= self.frame_nr < len(self.pose_points):
-            return
-        p = self.pose_points[self.frame_nr]
-        if p is None:
-            return
-        for i, j in SKELETON:
-            self.skeleton_lines += self.ax.plot([p[i, 0], p[j, 0]], [p[i, 1], p[j, 1]], color="lime", lw=2)
-
     def close(self):
         self.playing = False
         self.cap.release()
@@ -279,71 +239,6 @@ def new_player(box, video_path, state, canvas, old_player):
     for widget in box.winfo_children():
         widget.destroy()
     return VideoPanel(box, video_path, on_seek=lambda t: move_lines(state, canvas, t))
-
-
-# Pose Estimation
-POSE_MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
-                  "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task")
-POSE_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", "pose_landmarker_lite.task")
-
-
-def _angle(a, b, c):
-    """Winkel bei Punkt b zwischen den Strecken b->a und b->c, in Grad."""
-    ba, bc = a - b, c - b
-    cos = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-9)
-    return np.degrees(np.arccos(np.clip(cos, -1, 1)))
-
-
-def estimate_pose(video_path, progress=None):
-    """Läuft einmal durchs Video und schätzt pro Frame die Körperpunkte (MediaPipe Pose).
-
-    Rückgabe: {"t", "Knie", "Hüfte", "Ellbogen", "points"}
-        Winkel in Grad (nan, wenn keine Person erkannt), points: pro Frame (33, 2) Pixel oder None.
-    Es wird die Körperseite genommen, die die Kamera besser sieht.
-    """
-    import mediapipe as mp  
-    from mediapipe.tasks.python import BaseOptions, vision
-
-    if not os.path.exists(POSE_MODEL):           # Modell beim ersten Mal herunterladen (~6 MB)
-        os.makedirs(os.path.dirname(POSE_MODEL), exist_ok=True)
-        urllib.request.urlretrieve(POSE_MODEL_URL, POSE_MODEL)
-
-    options = vision.PoseLandmarkerOptions(base_options=BaseOptions(model_asset_path=POSE_MODEL),
-                                           running_mode=vision.RunningMode.VIDEO)
-    cap = cv2.VideoCapture(video_path)
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    t, knee, hip, elbow, points = [], [], [], [], []
-    with vision.PoseLandmarker.create_from_options(options) as landmarker:
-        nr = 0
-        while True:
-            ok, frame = cap.read()
-            if not ok:
-                break
-            h, w = frame.shape[:2]
-            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            result = landmarker.detect_for_video(image, int(nr * 1000 / fps))
-            t.append(nr / fps)
-            if result.pose_landmarks:
-                lm = result.pose_landmarks[0]
-                p = np.array([[q.x * w, q.y * h] for q in lm])
-                vis = np.array([q.visibility or 0 for q in lm])
-                # linke Seite: Schulter 11, Ellbogen 13, Handgelenk 15, Hüfte 23, Knie 25, Knöchel 27
-                # rechte Seite: jeweils +1
-                s = 0 if vis[[11, 13, 23, 25]].sum() >= vis[[12, 14, 24, 26]].sum() else 1
-                knee.append(_angle(p[23 + s], p[25 + s], p[27 + s]))
-                hip.append(_angle(p[11 + s], p[23 + s], p[25 + s]))
-                elbow.append(_angle(p[11 + s], p[13 + s], p[15 + s]))
-                points.append(p)
-            else:
-                knee.append(np.nan); hip.append(np.nan); elbow.append(np.nan); points.append(None)
-            nr += 1
-            if progress is not None and nr % 10 == 0:
-                progress(nr, n_frames)
-    cap.release()
-    return {"t": np.array(t), "Knie": np.array(knee), "Hüfte": np.array(hip),
-            "Ellbogen": np.array(elbow), "points": points}
-
 
 # Fenster
 def unique_name(markers, name):
@@ -509,7 +404,7 @@ def create_gui(video_path, imu_csv):
     #dicts
     files = {"video": video_path, "imu": imu_csv}
     meas = {"data": None, "markers": {}, "lines": [], "player": None}
-    ana = {"data": None, "markers": {}, "lines": [], "player": None, "video": None, "pose": None}
+    ana = {"data": None, "markers": {}, "lines": [], "player": None}
 
     # Measurement-Tab
     files_text = tk.StringVar()
@@ -730,12 +625,8 @@ def create_gui(video_path, imu_csv):
     marker_list2 = tk.Listbox(info_box, height=4)
     marker_list2.pack(fill="x", padx=5, pady=3)
 
-    pose_box = tk.LabelFrame(side_frame2, text="Pose Estimation")
-    show_skeleton = tk.BooleanVar(value=True)
-    pose_status = tk.StringVar(value="Gelenkwinkel (Knie, Hüfte, Ellbogen) aus dem Video schätzen.")
-
     def redraw_analysis():
-        ana["lines"] = draw_signals(fig2, canvas2, ana["data"], ana["markers"], ana["pose"])
+        ana["lines"] = draw_signals(fig2, canvas2, ana["data"], ana["markers"])
         if ana["player"] is not None:
             move_lines(ana, canvas2, ana["player"].current_time())
 
@@ -745,7 +636,7 @@ def create_gui(video_path, imu_csv):
             return
         try:
             data, saved_video, saved_markers = load_run(folder)
-            ana.update(data=data, markers=saved_markers, video=saved_video, pose=None)
+            ana.update(data=data, markers=saved_markers, video=saved_video)
             ana["player"] = new_player(video_box2, saved_video, ana, canvas2, ana["player"])
         except (OSError, ValueError, KeyError) as e:
             messagebox.showerror("Laden fehlgeschlagen", f"Keine gespeicherte Messung in\n{folder}\n\n{e}")
@@ -755,7 +646,6 @@ def create_gui(video_path, imu_csv):
         run_info.set(f"{os.path.basename(folder)}   |   Versatz {data['offset']:.3f} s   |   "
                      f"Dauer {data['t'][-1] - data['t'][0]:.2f} s   |   "
                      f"v_max (IMU) {np.nanmax(data['v']):.2f} m/s   |   {len(saved_markers)} Marker")
-        pose_status.set("Gelenkwinkel (Knie, Hüfte, Ellbogen) aus dem Video schätzen.")
 
     def on_marker2_select(event):
         selection = marker_list2.curselection()
@@ -774,46 +664,6 @@ def create_gui(video_path, imu_csv):
 
     canvas2.mpl_connect("button_press_event", on_plot2_click)
 
-    def on_toggle_skeleton():
-        if ana["player"] is not None:
-            points = ana["pose"]["points"] if ana["pose"] is not None and show_skeleton.get() else None
-            ana["player"].set_pose(points)
-
-    def on_pose():
-        if ana["video"] is None:
-            messagebox.showwarning("Keine Messung", "Bitte zuerst eine Messung laden.")
-            return
-        try:
-            import mediapipe
-        except ImportError:
-            messagebox.showerror("mediapipe fehlt", "Für Pose Estimation bitte installieren:\n\npip install mediapipe")
-            return
-
-        def progress(nr, total):
-            pose_status.set(f"Pose: Frame {nr} von {total} ...")
-            window.update()
-
-        window.config(cursor="watch")
-        try:
-            ana["pose"] = estimate_pose(ana["video"], progress)
-        except Exception as e:
-            messagebox.showerror("Pose Estimation fehlgeschlagen", f"{type(e).__name__}: {e}")
-            pose_status.set("Pose Estimation fehlgeschlagen.")
-            return
-        finally:
-            window.config(cursor="")
-        found = sum(p is not None for p in ana["pose"]["points"])
-        pose_status.set(f"Person in {found} von {len(ana['pose']['points'])} Frames erkannt.")
-        redraw_analysis()
-        on_toggle_skeleton()
-
-    tk.Button(pose_box, text="Pose schätzen", command=on_pose).pack(side="left", padx=5, pady=3)
-    tk.Checkbutton(pose_box, text="Skelett im Video", variable=show_skeleton,
-                   command=on_toggle_skeleton).pack(side="left")
-    # Reihenfolge: zuerst die Teile unten festmachen, dann bekommt das Video den restlichen Platz
-    tk.Label(side_frame2, textvariable=pose_status, anchor="w", wraplength=420, justify="left").pack(
-        side="bottom", fill="x")
-    pose_box.pack(side="bottom", fill="x", pady=(5, 0))
     info_box.pack(side="bottom", fill="x", pady=(5, 0))
     video_box2.pack(fill="both", expand=True)
 
