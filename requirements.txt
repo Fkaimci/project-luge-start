@@ -4,3 +4,4 @@ jupyterlab
 ipykernel
 matplotlib
 scipy
+mediapipe
