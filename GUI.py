@@ -16,6 +16,10 @@ import fake_data as fd
 from storage import load_run, save_run
 from video import find_video_event
 
+import threading
+import time
+from PIL import Image, ImageTk
+
 # True: Fake-Daten benutzen (GUI ohne echtes Video/CSV testen).
 USE_FAKE = False
 
@@ -66,9 +70,9 @@ def _start_value(values):
 def draw_signals(fig, canvas, data, markers, pose=None):
     """selben Zeitachse Rückgabe Liste der senkrechten Linien für die aktuelle Videozeit (eine pro Plot)."""
     fig.clear()
-    rows = 5 if pose is not None else 4
+    rows = 3 if pose is not None else 2          # Weg + v (+ Pose)
     axes = fig.subplots(rows, 1, sharex=True)
-    ax_pos, ax_v, ax_a, ax_w = axes[:4]
+    ax_pos, ax_v = axes[:2]
     t = data["t"]
 
     # Kamera: Weg in x und y ab Startposition
@@ -76,14 +80,15 @@ def draw_signals(fig, canvas, data, markers, pose=None):
     ax_pos.plot(t, data["y"] - _start_value(data["y"]), color=AXIS_COLORS[1], label="y (Kamera)")
     ax_pos.set_ylabel("Weg [m]")
 
-    # IMU: Geschwindigkeit, Beschleunigung, Drehrate
+    # IMU: Geschwindigkeit
     ax_v.plot(t, data["v"], color="tab:purple", label="v_x (IMU)")
     ax_v.set_ylabel("v [m/s]")
-    for k, name in enumerate("xyz"):
-        ax_a.plot(t, data["a"][:, k], color=AXIS_COLORS[k], label=f"a_{name}")
-        ax_w.plot(t, data["w"][:, k], color=AXIS_COLORS[k], label=f"ω_{name}")
-    ax_a.set_ylabel("a [m/s²]")
-    ax_w.set_ylabel("ω [rad/s]")
+
+    if pose is not None:
+        ax_p = axes[2]
+        for name, color in [("Knie", "tab:red"), ("Hüfte", "tab:brown"), ("Ellbogen", "tab:gray")]:
+            ax_p.plot(pose["t"], pose[name], color=color, label=name)
+        ax_p.set_ylabel("Winkel [°]")
 
     if pose is not None:
         ax_p = axes[4]
@@ -354,6 +359,140 @@ def fill_marker_list(listbox, markers):
     for name, time in sorted(markers.items(), key=lambda item: item[1]):
         listbox.insert(tk.END, f"{time:7.3f} s   {name}")
 
+# Video live aufnehmen (Webcam / angeschlossene Kamera)
+def open_recorder(window, on_done):
+    rec = tk.Toplevel(window)
+    rec.title("Video aufnehmen")
+    rec.geometry("760x620")
+    rec.transient(window)
+
+    state = {"cap": None, "writer": None, "running": False, "recording": False,
+             "frame": None, "n": 0, "t_start": 0.0, "path": None, "thread": None, "photo": None}
+
+    top = tk.Frame(rec)
+    top.pack(fill="x", padx=10, pady=5)
+    tk.Label(top, text="Kamera Nr.:").pack(side="left")
+    cam_var = tk.StringVar(value="0")
+    tk.Spinbox(top, from_=0, to=5, width=4, textvariable=cam_var).pack(side="left")
+    tk.Label(rec, text="Tipp: zuerst die IMU-Aufnahme in der Movella-App starten, dann hier aufnehmen.\n"
+                       "Den ArUco-Marker (ID 0, 5 cm) gut sichtbar am Schlitten anbringen.",
+             justify="left", fg="gray30").pack(anchor="w", padx=10)
+
+    preview = tk.Label(rec, bg="black")
+    preview.pack(fill="both", expand=True, padx=10, pady=5)
+    info = tk.StringVar(value="Kamera wird geöffnet ...")
+    tk.Label(rec, textvariable=info, anchor="w").pack(fill="x", padx=10)
+    row = tk.Frame(rec)
+    row.pack(pady=8)
+
+    def reader():
+        """Läuft im Hintergrund: Bild holen, beim Aufnehmen in die Datei schreiben."""
+        while state["running"]:
+            ok, frame = state["cap"].read()
+            if not ok:
+                time.sleep(0.01)
+                continue
+            if state["recording"] and state["writer"] is not None:
+                state["writer"].write(frame)
+                state["n"] += 1
+            state["frame"] = frame
+
+    def open_camera():
+        close_camera()
+        cap = cv2.VideoCapture(int(cam_var.get()))
+        if not cap.isOpened():
+            info.set(f"Kamera {cam_var.get()} lässt sich nicht öffnen. Andere Nummer probieren.")
+            return
+        state["cap"], state["running"] = cap, True
+        state["thread"] = threading.Thread(target=reader, daemon=True)
+        state["thread"].start()
+        info.set(f"Kamera {cam_var.get()} offen. 'Aufnahme starten' drücken.")
+
+    def close_camera():
+        state["running"] = False
+        if state["thread"] is not None:
+            state["thread"].join(timeout=1)
+        if state["cap"] is not None:
+            state["cap"].release()
+        state.update(cap=None, thread=None, frame=None)
+
+    def show_preview():
+        """Alle 30 ms das neueste Bild anzeigen (verkleinert)."""
+        if not rec.winfo_exists():
+            return
+        frame = state["frame"]
+        if frame is not None:
+            h, w = frame.shape[:2]
+            k = min(720 / w, 440 / h)
+            small = cv2.resize(frame, (int(w * k), int(h * k)))
+            if state["recording"]:
+                cv2.circle(small, (20, 20), 8, (0, 0, 255), -1)      # roter Punkt = es wird aufgenommen
+                secs = time.time() - state["t_start"]
+                cv2.putText(small, f"REC {secs:5.1f} s", (35, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
+            rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
+            state["photo"] = ImageTk.PhotoImage(Image.fromarray(rgb))  # Referenz merken, sonst verschwindet das Bild
+            preview.config(image=state["photo"])
+        rec.after(30, show_preview)
+
+    def start_recording():
+        if state["cap"] is None or state["frame"] is None:
+            messagebox.showwarning("Keine Kamera", "Es kommt noch kein Bild von der Kamera.", parent=rec)
+            return
+        os.makedirs("aufnahmen", exist_ok=True)
+        path = os.path.abspath(os.path.join("aufnahmen", datetime.now().strftime("Aufnahme_%Y-%m-%d_%H-%M-%S.mp4")))
+        h, w = state["frame"].shape[:2]
+        fps = state["cap"].get(cv2.CAP_PROP_FPS)
+        fps = fps if 1 < fps < 300 else 30.0      # Webcams melden oft 0 -> 30 annehmen
+        state["writer"] = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        state.update(path=path, n=0, t_start=time.time(), recording=True)
+        start_button.config(state="disabled")
+        stop_button.config(state="normal")
+        info.set(f"Aufnahme läuft ({w}x{h}, {fps:.0f} fps) ... -> {path}")
+
+    def stop_recording():
+        if not state["recording"]:
+            return
+        state["recording"] = False
+        time.sleep(0.05)                           # letztes Bild fertig schreiben lassen
+        state["writer"].release()
+        state["writer"] = None
+        secs = time.time() - state["t_start"]
+        real_fps = state["n"] / secs if secs > 0 else 0
+        start_button.config(state="normal")
+        stop_button.config(state="disabled")
+        info.set(f"Gespeichert: {state['n']} Bilder in {secs:.1f} s (echt {real_fps:.1f} fps).")
+        # Hinweis: Weicht die echte Bildrate von der in der Datei ab, gleicht sync.py das über den
+        # Zeitfaktor automatisch aus (wie bei Slow-Motion).
+        if messagebox.askyesno("Aufnahme fertig", f"Video gespeichert:\n{state['path']}\n\n"
+                               "Dieses Video jetzt für die Analyse verwenden?", parent=rec):
+            path = state["path"]
+            on_close()
+            on_done(path)
+
+    def on_close():
+        if state["recording"]:
+            stop_recording_silent()
+        close_camera()
+        rec.destroy()
+
+    def stop_recording_silent():
+        state["recording"] = False
+        time.sleep(0.05)
+        if state["writer"] is not None:
+            state["writer"].release()
+            state["writer"] = None
+
+    tk.Button(row, text="Kamera öffnen", command=open_camera).pack(side="left", padx=3)
+    start_button = tk.Button(row, text="● Aufnahme starten", fg="red", command=start_recording)
+    start_button.pack(side="left", padx=3)
+    stop_button = tk.Button(row, text="■ Stopp", command=stop_recording, state="disabled")
+    stop_button.pack(side="left", padx=3)
+    tk.Button(row, text="Schließen", command=on_close).pack(side="left", padx=3)
+    rec.protocol("WM_DELETE_WINDOW", on_close)
+
+    open_camera()
+    show_preview()
+
 
 def create_gui(video_path, imu_csv):
     window = tk.Tk()
@@ -553,7 +692,17 @@ def create_gui(video_path, imu_csv):
         tk.Button(folder_row, text="Ändern…", command=choose_folder).pack(side="right")
         tk.Button(save_window, text="Speichern", command=do_save).pack(pady=15)
 
+    def on_recorded(path):
+        files["video"] = path
+        csv = filedialog.askopenfilename(title="IMU-CSV zu dieser Aufnahme wählen",
+                                             filetypes=[("CSV", "*.csv"), ("Alle Dateien", "*.*")])
+        if csv:
+            files["imu"] = csv
+        show_files()
+        status.set("Aufnahme übernommen. Bitte 'Analysieren' klicken.")
+
     tk.Button(buttons, text="Dateien wählen…", command=choose_files).pack(side="left")
+    tk.Button(buttons, text="● Video aufnehmen…", command=lambda: open_recorder(window, on_recorded)).pack(side="left", padx=(5, 0))
     tk.Button(buttons, text="Analysieren", command=on_analyse).pack(side="left", padx=5)
     tk.Button(buttons, text="Speichern", command=on_save).pack(side="left")
 
